@@ -17,6 +17,8 @@ concurrency:
 jobs:
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,20 +27,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Зависимости
         run: |
           python -m pip install --upgrade pip >/dev/null
           pip install ruff pytest pytest-asyncio greenlet >/dev/null
-          for f in requirements.txt requirements-dev.txt; do
-            if [ -f "$f" ]; then
-              echo "--- $f"
-              pip install -r "$f" 2>&1 | tail -5 || true
-            fi
-          done
+          if [ -f requirements.txt ]; then
+            echo "--- requirements.txt"
+            pip install -r requirements.txt 2>&1 | tail -20
+          fi
+          if [ -f requirements-dev.txt ]; then
+            echo "--- requirements-dev.txt"
+            pip install -r requirements-dev.txt 2>&1 | tail -20
+          fi
           if [ ! -f requirements.txt ] && [ -f pyproject.toml ]; then
             echo "--- pyproject.toml"
-            pip install -e ".[dev]" 2>&1 | tail -5 || pip install -e . 2>&1 | tail -5 || true
+            pip install -e ".[dev]" 2>&1 | tail -20 || pip install -e . 2>&1 | tail -20
           fi
 
       - name: Синтаксис Python
@@ -58,7 +63,7 @@ jobs:
       - name: Тесты (если есть)
         run: |
           if [ -d tests ]; then
-            pytest -q --maxfail=5 || exit 1
+            pytest -q --maxfail=5
           else
             echo "Каталога tests нет, шаг пропущен"
           fi
@@ -66,7 +71,14 @@ jobs:
       - name: Поиск секретов (gitleaks, отчёт)
         run: |
           curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz | tar -xz gitleaks
-          ./gitleaks detect --source . --config .gitleaks.toml --redact --no-banner --report-format json --report-path /tmp/leaks.json --exit-code 0 || true
+          CONFIG_ARGS=()
+          if [ -f .gitleaks.toml ]; then
+            CONFIG_ARGS=(--config .gitleaks.toml)
+          else
+            echo "Файл .gitleaks.toml не найден, используется конфиг по умолчанию" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          ./gitleaks detect --source . "${CONFIG_ARGS[@]}" --redact --no-banner \
+            --report-format json --report-path /tmp/leaks.json --exit-code 0 || true
           python -c "import json,os;d=json.load(open('/tmp/leaks.json')) if os.path.exists('/tmp/leaks.json') else [];print('Потенциальных секретов:',len(d));[print('-',x.get('File'),x.get('RuleID'),x.get('StartLine')) for x in d[:25]]" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
