@@ -1,27 +1,15 @@
-"""Проверки качества собранного навыка.
-
-Три независимых сита, которые применяются ДО обращения к модели:
-
-* целостность бандла — навык ссылается на файлы, которые обязаны лежать рядом;
-* реклама внутри навыка — продажа курсов/подписок вместо инструкции;
-* пригодность к нашему стеку — навык должен попадать в целевые домены,
-  иначе библиотека превращается в свалку «интересного вообще».
-
-Всё здесь детерминировано и без сети: результат одинаков на одинаковом входе.
-"""
+"""Проверки качества собранного навыка."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 from typing import Any, Iterable
 
-# Пути, на которые ссылается SKILL.md и которые обязаны существовать в бандле.
 REFERENCE_PATTERN = re.compile(
     r"(?<![\w/.-])"
     r"((?:scripts|references|templates|assets|examples|docs)/[\w./\-]+\.(?:py|sh|bash|md|json|ya?ml|toml|txt|csv|js|mjs|ts|tsx|jsx|html))"
 )
 
-# Признаки торговли и монетизации внутри навыка.
 PROMO_PATTERNS: tuple[tuple[str, str], ...] = (
     ("gumroad", r"gumroad\.com"),
     ("stripe-payment-link", r"(?:buy|pay)\.stripe\.com"),
@@ -46,7 +34,6 @@ def _clean_reference(value: str) -> str:
 
 
 def extract_references(text: str) -> list[str]:
-    """Возвращает уникальные относительные пути, упомянутые в SKILL.md."""
     found: list[str] = []
     for match in REFERENCE_PATTERN.finditer(text or ""):
         path = _clean_reference(match.group(1))
@@ -60,11 +47,6 @@ def is_glob_reference(path: str) -> bool:
 
 
 def missing_references(references: Iterable[str], files: set[str]) -> list[str]:
-    """Какие из ссылок не покрыты файлами бандла.
-
-    Глобы (`references/*.md`) считаются покрытыми, если есть хотя бы один файл
-    под этим префиксом: точное имя в тексте могло быть примером.
-    """
     normalized = {item.replace("\\", "/") for item in files}
     missing: list[str] = []
     for ref in references:
@@ -91,7 +73,6 @@ def bundle_files(bundle_dir: Path) -> set[str]:
 
 
 def check_bundle(skill_md: str, bundle_dir: Path) -> dict[str, Any]:
-    """Целостность навыка: ссылки против фактических файлов рядом с SKILL.md."""
     references = extract_references(skill_md)
     files = bundle_files(bundle_dir)
     missing = missing_references(references, files)
@@ -105,7 +86,6 @@ def check_bundle(skill_md: str, bundle_dir: Path) -> dict[str, Any]:
 
 
 def detect_promo(text: str) -> dict[str, Any]:
-    """Ищет торговлю внутри навыка. Чем больше совпавших шаблонов, тем хуже."""
     hits: list[str] = []
     for name, pattern in PROMO_PATTERNS:
         if re.search(pattern, text or ""):
@@ -122,7 +102,6 @@ def _tokens(text: str) -> set[str]:
 
 
 def similarity(first: str, second: str) -> float:
-    """Жаккар по словам: устойчивее диффлиба на коротких summary."""
     left, right = _tokens(first), _tokens(second)
     if not left or not right:
         return 0.0
@@ -130,12 +109,6 @@ def similarity(first: str, second: str) -> float:
 
 
 def fit_score(text: str, profile: dict[str, Any]) -> dict[str, Any]:
-    """Насколько навык попадает в целевые домены владельца (0-100).
-
-    Формула намеренно простая: для каждого домена считаем число попаданий
-    ключевых слов, нормируем на три попадания (s_d), берём лучший домен и
-    добавляем по 5 баллов за каждый дополнительный домен с s_d >= 0.5.
-    """
     lowered = (text or "").lower()
     domains = profile.get("domains") or []
     scored: list[dict[str, Any]] = []
@@ -170,10 +143,9 @@ def precheck(
     min_fit: int = 0,
     max_promo_hits: int = 0,
 ) -> dict[str, Any]:
-    """Сводит все сита в один вердикт. Пустой `reasons` = кандидат проходит."""
     bundle = check_bundle(skill_md, bundle_dir)
     promo = detect_promo(skill_md)
-    fit = fit_score(skill_md, profile) if profile else {"score": None, "domains": []}
+    fit = fit_score(skill_md, profile) if profile else {"score": None, "best_domain": None, "domains": []}
 
     reasons: list[str] = []
     if require_complete_bundle and not bundle["complete"]:
