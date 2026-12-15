@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,8 @@ Do not invent technical claims, APIs, commands, or sources that were not support
 
 def read_raw_file(relative_path: str) -> str:
     absolute = ROOT / "data" / relative_path
+    if not absolute.exists():
+        raise FileNotFoundError(f"Raw file not found: {absolute}")
     return absolute.read_text(encoding="utf-8", errors="replace")
 
 
@@ -117,7 +120,10 @@ Candidate SKILL.md:
             {"role": "user", "content": user_prompt},
         ],
     )
-    return json.loads(response.choices[0].message.content)
+    content_text = response.choices[0].message.content
+    if not content_text:
+        raise ValueError("Groq returned empty content")
+    return json.loads(content_text)
 
 
 def clean_model_markdown(markdown: str, title: str, summary: str) -> str:
@@ -127,7 +133,10 @@ def clean_model_markdown(markdown: str, title: str, summary: str) -> str:
 
     metadata, body = parse_frontmatter(markdown)
     name = slugify(str(metadata.get("name") or title))
-    description = str(metadata.get("description") or summary).replace('"', "'").strip()
+    description = re.sub(
+        r"\s+", " ",
+        str(metadata.get("description") or summary).replace('"', "'"),
+    ).strip()
     return f'---\nname: "{name}"\ndescription: "{description}"\n---\n\n{body.strip()}\n'
 
 
@@ -155,8 +164,6 @@ def publish_skill(
 
     (target_dir / "SKILL.md").write_text(normalized, encoding="utf-8")
 
-    # Копируем скрипты и references вместе с навыком: иначе опубликованный
-    # навык ссылается на файлы, которых нет ни в библиотеке, ни у читателя.
     copied: list[str] = []
     if bundle_dir and bundle_dir.exists():
         for path in sorted(bundle_dir.rglob("*")):
@@ -204,7 +211,16 @@ def analyze(limit: int) -> dict[str, Any]:
 
     pending_payload = load_json(PENDING_FILE, {"items": []})
     analyzed_payload = load_json(ANALYZED_FILE, {"items": []})
-    pending = pending_payload.get("items", [])
+
+    # Дедупликация pending по candidate_id
+    seen_ids: set[str] = set()
+    pending: list[dict[str, Any]] = []
+    for item in pending_payload.get("items", []):
+        cid = item.get("candidate_id")
+        if cid and cid not in seen_ids:
+            seen_ids.add(cid)
+            pending.append(item)
+
     existing_analyzed_ids = {item["candidate_id"] for item in analyzed_payload.get("items", [])}
 
     client = get_client()
@@ -226,7 +242,6 @@ def analyze(limit: int) -> dict[str, Any]:
             keep_pending.append(candidate)
 
     def rejection(reason: str, details: dict[str, Any], candidate: dict[str, Any], summary: str) -> dict[str, Any]:
-        """Готовый отказ без обращения к модели: причина всегда машинночитаемая."""
         return {
             "decision": "reject",
             "title": candidate["title"],
@@ -274,8 +289,6 @@ def analyze(limit: int) -> dict[str, Any]:
                 "files": gate["bundle"]["files"],
             }
 
-            duplicate = find_near_duplicate(content, candidate["title"])
-
             if len(content.strip()) < min_chars:
                 review = rejection(
                     "too_short",
@@ -303,16 +316,18 @@ def analyze(limit: int) -> dict[str, Any]:
                     candidate,
                     "Exact duplicate of an existing library item.",
                 )
-            elif duplicate:
-                review = rejection(
-                    "duplicate_near",
-                    duplicate,
-                    candidate,
-                    "Near-duplicate of an existing library item.",
-                )
             else:
-                review = model_review(client, model, candidate, content)
-                review["gate"] = {"reason": None, "fit": gate["fit"], "promo": gate["promo"]["hits"]}
+                duplicate = find_near_duplicate(content, candidate["title"])
+                if duplicate:
+                    review = rejection(
+                        "duplicate_near",
+                        duplicate,
+                        candidate,
+                        "Near-duplicate of an existing library item.",
+                    )
+                else:
+                    review = model_review(client, model, candidate, content)
+                    review["gate"] = {"reason": None, "fit": gate["fit"], "promo": gate["promo"]["hits"]}
 
             safety_flags = review.get("safety_flags", [])
             accepted = (
