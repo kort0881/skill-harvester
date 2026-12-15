@@ -1,10 +1,5 @@
 """Аудит уже опубликованной библиотеки теми же ситами, что и при приёме.
 
-Зачем: правила ужесточаются задним числом. В библиотеке остаются навыки, которые
-сейчас не прошли бы приём — со ссылками на отсутствующие скрипты, с рекламой
-внутри, не по профилю. Скрипт находит их и (по флагу) уносит в карантин,
-не удаляя: вернуть — один `mv`.
-
     python scripts/audit_library.py --dry
     python scripts/audit_library.py --quarantine
 """
@@ -18,29 +13,41 @@ from typing import Any
 from common import (
     INDEX_FILE,
     LIBRARY_DIR,
-    ROOT,
+    REPORTS_DIR,
     SKILLS_DIR,
     load_json,
     load_yaml,
     now_iso,
     save_json,
     utc_stamp,
-    REPORTS_DIR,
 )
 from integrity import precheck, similarity
 
 QUARANTINE_DIR = LIBRARY_DIR / "quarantine"
 
 
+def resolve_skill_dir(library_id: str) -> Path:
+    """Найти папку навыка по library_id, с fallback по подпапкам категорий."""
+    direct = SKILLS_DIR / library_id
+    if direct.exists():
+        return direct
+    matches = list(SKILLS_DIR.glob(f"*/{library_id}"))
+    return matches[0] if matches else direct
+
+
 def audit_item(skill_dir: Path, gates: dict[str, Any], profile: dict[str, Any] | None) -> dict[str, Any]:
     skill_md_path = skill_dir / "SKILL.md"
     if not skill_md_path.exists():
-        return {"passed": False, "reasons": ["no_skill_md"], "bundle": {"missing": [], "files": []},
-                "promo": {"hits": []}, "fit": {"score": None}}
+        return {
+            "passed": False,
+            "reasons": ["no_skill_md"],
+            "bundle": {"missing": [], "files": []},
+            "promo": {"hits": []},
+            "fit": {"score": None, "best_domain": None, "domains": []},
+        }
 
     text = skill_md_path.read_text(encoding="utf-8", errors="replace")
-    # Для опубликованного навыка бандл — это его собственная папка.
-    result = precheck(
+    return precheck(
         text,
         skill_dir,
         profile=profile,
@@ -48,8 +55,6 @@ def audit_item(skill_dir: Path, gates: dict[str, Any], profile: dict[str, Any] |
         min_fit=int(gates.get("minimum_fit_score", 35)),
         max_promo_hits=int(gates.get("max_promo_hits", 0)),
     )
-    # SKILL.md сам себя не считает: он есть в списке файлов, но ссылки на него нет.
-    return result
 
 
 def find_duplicate_groups(items: list[dict[str, Any]], threshold: float) -> list[dict[str, Any]]:
@@ -88,7 +93,7 @@ def audit(quarantine: bool = False) -> dict[str, Any]:
 
     for item in items:
         library_id = item.get("library_id", "")
-        skill_dir = SKILLS_DIR / library_id
+        skill_dir = resolve_skill_dir(library_id)
         result = audit_item(skill_dir, gates, profile)
         entry = {
             "library_id": library_id,
@@ -98,12 +103,12 @@ def audit(quarantine: bool = False) -> dict[str, Any]:
             "missing": (result.get("bundle") or {}).get("missing", []),
             "promo": (result.get("promo") or {}).get("hits", []),
             "fit_score": (result.get("fit") or {}).get("score"),
+            "has_metadata": (skill_dir / "metadata.json").exists(),
         }
         if result["passed"]:
             clean.append(library_id)
         else:
             findings.append(entry)
-        if not result["passed"]:
             print(
                 f"FAIL {library_id}: {', '.join(entry['reasons'])}"
                 f" | missing={len(entry['missing'])} promo={len(entry['promo'])} fit={entry['fit_score']}"
@@ -114,11 +119,15 @@ def audit(quarantine: bool = False) -> dict[str, Any]:
     moved: list[str] = []
     if quarantine and findings:
         QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+        skills_root = SKILLS_DIR.resolve()
         for entry in findings:
-            source = SKILLS_DIR / entry["library_id"]
-            target = QUARANTINE_DIR / entry["library_id"]
+            source = (SKILLS_DIR / entry["library_id"]).resolve()
+            if not str(source).startswith(str(skills_root)):
+                print(f"Skipping suspicious library_id: {entry['library_id']}")
+                continue
             if not source.exists():
                 continue
+            target = QUARANTINE_DIR / entry["library_id"]
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
                 shutil.rmtree(target)
@@ -155,8 +164,9 @@ def _reason_counts(findings: list[dict[str, Any]]) -> dict[str, int]:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--quarantine", action="store_true", help="унести провалившиеся в library/quarantine")
-    parser.add_argument("--dry", action="store_true", help="только отчёт (по умолчанию)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--quarantine", action="store_true", help="унести провалившиеся в library/quarantine")
+    group.add_argument("--dry", action="store_true", help="только отчёт (по умолчанию)")
     args = parser.parse_args()
     result = audit(quarantine=args.quarantine)
     print(
