@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,10 @@ def utc_stamp() -> str:
 
 
 def load_yaml(relative_path: str) -> dict[str, Any]:
-    with (CONFIG_DIR / relative_path).open("r", encoding="utf-8") as file:
+    path = CONFIG_DIR / relative_path
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    with path.open("r", encoding="utf-8") as file:
         return yaml.safe_load(file) or {}
 
 
@@ -65,14 +69,18 @@ def sha256_text(value: str) -> str:
 
 
 def slugify(value: str, max_length: int = 80) -> str:
+    original = value
     value = value.lower().strip()
     value = re.sub(r"[^a-z0-9а-яё]+", "-", value, flags=re.IGNORECASE)
     value = re.sub(r"-{2,}", "-", value).strip("-")
-    return (value[:max_length].strip("-") or "unnamed-skill")
+    if not value:
+        return f"skill-{hashlib.sha256(original.encode('utf-8')).hexdigest()[:12]}"
+    return value[:max_length].strip("-") or "unnamed-skill"
 
 
 def safe_relative_path(value: str) -> str:
     value = value.replace("\\", "/").strip("/")
+    value = re.sub(r"^[A-Za-z]:", "", value)
     value = re.sub(r"[^A-Za-z0-9._/-]+", "-", value)
     return value.replace("..", "-")
 
@@ -98,7 +106,13 @@ def parse_frontmatter(markdown: str) -> tuple[dict[str, Any], str]:
 
 def markdown_excerpt(text: str, max_chars: int = 750) -> str:
     cleaned = re.sub(r"\s+", " ", text).strip()
-    return cleaned[:max_chars] + ("…" if len(cleaned) > max_chars else "")
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[:max_chars]
+    last_space = cut.rfind(" ")
+    if last_space > max_chars * 0.8:
+        cut = cut[:last_space]
+    return cut + "…"
 
 
 def extract_title(markdown: str, fallback: str) -> str:
@@ -124,16 +138,22 @@ def ensure_library_index() -> dict[str, Any]:
     return index
 
 
+def build_hash_index(index: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    index = index or ensure_library_index()
+    return {item["content_hash"]: item for item in index["skills"] if item.get("content_hash")}
+
+
 def find_library_skill_by_hash(content_hash: str) -> dict[str, Any] | None:
-    index = ensure_library_index()
-    return next(
-        (item for item in index["skills"] if item.get("content_hash") == content_hash),
-        None,
-    )
+    return build_hash_index().get(content_hash)
+
+
+@lru_cache(maxsize=1)
+def _load_categories() -> dict[str, Any]:
+    return load_yaml("categories.yml").get("categories", {})
 
 
 def category_from_text(text: str, fallback: str = "general") -> str:
-    categories = load_yaml("categories.yml").get("categories", {})
+    categories = _load_categories()
     normalized = text.lower()
     best_name = fallback
     best_score = 0
@@ -184,8 +204,22 @@ def git_commit_if_changed(message: str) -> bool:
             check=True,
         )
         subprocess.run(["git", "commit", "-m", message], cwd=ROOT, check=True)
-        subprocess.run(["git", "push"], cwd=ROOT, check=True)
-        return True
+
+        for attempt in range(1, 4):
+            try:
+                subprocess.run(["git", "push"], cwd=ROOT, check=True)
+                return True
+            except subprocess.CalledProcessError:
+                if attempt == 3:
+                    raise
+                print(f"Push failed (attempt {attempt}), pulling --rebase and retrying...")
+                ref = os.getenv("GITHUB_REF_NAME", "main")
+                subprocess.run(
+                    ["git", "pull", "--rebase", "origin", ref],
+                    cwd=ROOT,
+                    check=True,
+                )
+        return False
     except subprocess.CalledProcessError as error:
         print(f"Git commit skipped: {error}")
         return False
