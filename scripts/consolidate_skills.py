@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 from collections import defaultdict
 from typing import Any
 
@@ -17,6 +16,7 @@ from common import (
     ensure_library_index,
     load_yaml,
     now_iso,
+    parse_frontmatter,
     save_json,
     sha256_text,
     slugify,
@@ -46,11 +46,11 @@ Requirements for canonical_skill_markdown:
 - Preserve attribution in a Sources / Derived From section that lists supplied library IDs.
 """
 
-TOKEN_PATTERN = re.compile(r"[A-Za-zА-Яа-яЁё0-9_-]{3,}")
-
 
 def tokenize(text: str) -> set[str]:
-    return {token.lower() for token in TOKEN_PATTERN.findall(text)}
+    import re
+    pattern = re.compile(r"[A-Za-zА-Яа-яЁё0-9_-]{3,}")
+    return {token.lower() for token in pattern.findall(text)}
 
 
 def jaccard(a: set[str], b: set[str]) -> float:
@@ -58,10 +58,10 @@ def jaccard(a: set[str], b: set[str]) -> float:
 
 
 def load_skill_text(library_id: str) -> str:
-    return (SKILLS_DIR / library_id / "SKILL.md").read_text(
-        encoding="utf-8",
-        errors="replace",
-    )
+    path = SKILLS_DIR / library_id / "SKILL.md"
+    if not path.exists():
+        raise FileNotFoundError(f"SKILL.md not found for {library_id}: {path}")
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def find_groups(index: dict[str, Any], threshold: float, limit: int) -> list[list[dict[str, Any]]]:
@@ -73,26 +73,27 @@ def find_groups(index: dict[str, Any], threshold: float, limit: int) -> list[lis
     groups: list[list[dict[str, Any]]] = []
 
     for items in by_category.values():
+        tokens = {
+            item["library_id"]: tokenize(
+                f"{item.get('title', '')} {item.get('summary', '')} {' '.join(item.get('tags', []))}"
+            )
+            for item in items
+        }
         consumed: set[str] = set()
         for item in items:
             if item["library_id"] in consumed:
                 continue
-
-            left = tokenize(f"{item.get('title', '')} {item.get('summary', '')} {' '.join(item.get('tags', []))}")
+            left = tokens[item["library_id"]]
             group = [item]
-
             for other in items:
                 if other["library_id"] == item["library_id"] or other["library_id"] in consumed:
                     continue
-                right = tokenize(f"{other.get('title', '')} {other.get('summary', '')} {' '.join(other.get('tags', []))}")
-                if jaccard(left, right) >= threshold:
+                if jaccard(left, tokens[other["library_id"]]) >= threshold:
                     group.append(other)
-
             if len(group) >= 2:
                 for member in group:
                     consumed.add(member["library_id"])
                 groups.append(group)
-
             if len(groups) >= limit:
                 return groups
 
@@ -137,7 +138,10 @@ def ask_model(client: Groq, model: str, group: list[dict[str, Any]]) -> dict[str
             },
         ],
     )
-    return json.loads(response.choices[0].message.content)
+    content = response.choices[0].message.content
+    if not content:
+        raise ValueError("Groq returned empty content")
+    return json.loads(content)
 
 
 def consolidate(limit: int) -> dict[str, Any]:
@@ -152,7 +156,7 @@ def consolidate(limit: int) -> dict[str, Any]:
     for group in groups:
         try:
             review = ask_model(client, model, group)
-            if not review.get("should_consolidate"):
+            if review.get("should_consolidate") is not True:
                 results.append(
                     {
                         "source_library_ids": [item["library_id"] for item in group],
@@ -168,10 +172,36 @@ def consolidate(limit: int) -> dict[str, Any]:
             if not content:
                 raise ValueError("The model did not return canonical_skill_markdown.")
 
+            fm, _ = parse_frontmatter(content)
+            if not fm.get("name") or not fm.get("description"):
+                raise ValueError(
+                    "canonical_skill_markdown must include name and description in frontmatter"
+                )
+
             group_hash = sha256_text("|".join(sorted(item["library_id"] for item in group)))[:10]
             directory = SKILLS_DIR / category / f"{slugify(title)}-canonical-{group_hash}"
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "SKILL.md").write_text(content + "\n", encoding="utf-8")
+
+            # Копируем bundle-файлы из исходных навыков в канонический каталог.
+            copied: list[str] = []
+            seen_files: set[str] = set()
+            for item in group:
+                source_dir = SKILLS_DIR / item["library_id"]
+                if not source_dir.exists():
+                    continue
+                for path in sorted(source_dir.rglob("*")):
+                    if not path.is_file() or path.name.lower() in ("skill.md", "metadata.json"):
+                        continue
+                    relative = path.relative_to(source_dir)
+                    rel_str = str(relative).replace("\\", "/")
+                    if rel_str in seen_files:
+                        continue
+                    seen_files.add(rel_str)
+                    destination = directory / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(path.read_bytes())
+                    copied.append(rel_str)
 
             library_id = f"{category}/{directory.name}"
             metadata = {
@@ -191,9 +221,18 @@ def consolidate(limit: int) -> dict[str, Any]:
                     "reason": review.get("reason", ""),
                     "model": model,
                 },
+                "bundle": {"files": copied},
             }
             save_json(directory / "metadata.json", metadata)
-            index["skills"].append(metadata)
+
+            existing = next(
+                (item for item in index["skills"] if item["library_id"] == library_id),
+                None,
+            )
+            if existing:
+                existing.update(metadata)
+            else:
+                index["skills"].append(metadata)
 
             originals = {item["library_id"] for item in group}
             for item in index["skills"]:
