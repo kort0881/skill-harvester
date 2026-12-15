@@ -2,7 +2,6 @@ name: Consolidate similar skills monthly
 
 on:
   schedule:
-    # Первое число месяца в 08:43 UTC.
     - cron: "43 8 1 * *"
   workflow_dispatch:
     inputs:
@@ -25,28 +24,37 @@ concurrency:
 jobs:
   consolidate:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
+
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GROQ_CONSOLIDATION_MODEL: ${{ github.event.inputs.model || 'openai/gpt-oss-120b' }}
+      MAX_CONSOLIDATION_GROUPS: ${{ github.event.inputs.limit || '5' }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify Groq API key
+        run: |
+          if [ -z "${GROQ_API_KEY}" ]; then
+            echo "GROQ_API_KEY secret is not set" >&2
+            exit 1
+          fi
 
       - name: Consolidate duplicate skills with Groq
-        env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GROQ_CONSOLIDATION_MODEL: ${{ inputs.model || 'openai/gpt-oss-120b' }}
-          MAX_CONSOLIDATION_GROUPS: ${{ inputs.limit || '5' }}
         run: python run.py consolidate --limit "${MAX_CONSOLIDATION_GROUPS}"
 
       - name: Build library README
@@ -58,4 +66,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data library
           git diff --cached --quiet || git commit -m "chore: consolidate duplicate skills"
-          git push
+          for i in 1 2 3; do
+            git push && break
+            echo "Push failed, retrying after pull --rebase..."
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            sleep 5
+          done
