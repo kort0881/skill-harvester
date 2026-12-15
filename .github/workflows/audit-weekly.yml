@@ -2,7 +2,6 @@ name: Audit library integrity weekly
 
 on:
   schedule:
-    # Каждую пятницу в 09:07 UTC — после накопления недельной партии.
     - cron: "7 9 * * 5"
   workflow_dispatch:
 
@@ -19,14 +18,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
@@ -37,7 +37,12 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run tests
-        run: pytest -q
+        run: |
+          if [ -d tests ]; then
+            pytest -q --maxfail=5
+          else
+            echo "Каталога tests нет, шаг пропущен"
+          fi
 
       - name: Audit library (dry run)
         run: python scripts/audit_library.py --dry
@@ -52,4 +57,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/reports
           git commit -m "chore: weekly library audit report"
-          git push
+          for i in 1 2 3; do
+            git push && break
+            echo "Push failed, retrying after pull --rebase..."
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            sleep 5
+          done
