@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from github import Auth, Github
-from github.GithubException import GithubException, RateLimitExceededException
+from github.GithubException import GithubException
 
 from common import (
     CANDIDATES_DIR,
@@ -28,37 +28,38 @@ from integrity import check_bundle
 SEEN_FILE = CANDIDATES_DIR / "seen.json"
 PENDING_FILE = CANDIDATES_DIR / "pending.json"
 
-# Что из папки навыка вообще имеет смысл качать. Бинарники, картинки и модели
-# пропускаем: они не нужны для воспроизведения инструкции, но раздувают репозиторий.
 BUNDLE_EXTENSIONS = {
-    ".md",
-    ".py",
-    ".sh",
-    ".bash",
-    ".js",
-    ".mjs",
-    ".cjs",
-    ".ts",
-    ".tsx",
-    ".jsx",
-    ".json",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".ini",
-    ".cfg",
-    ".conf",
-    ".txt",
-    ".csv",
-    ".html",
-    ".css",
-    ".sql",
+    ".md", ".py", ".sh", ".bash", ".js", ".mjs", ".cjs",
+    ".ts", ".tsx", ".jsx", ".json", ".yaml", ".yml", ".toml",
+    ".ini", ".cfg", ".conf", ".txt", ".csv", ".html", ".css", ".sql",
 }
+
+SEARCH_THROTTLE_SECONDS = 0.5
+DEFAULT_RATE_LIMIT_WAIT = 60.0
 
 
 def github_client() -> Github:
     token = os.getenv("GITHUB_TOKEN")
     return Github(auth=Auth.Token(token)) if token else Github()
+
+
+def handle_rate_limit(error: GithubException) -> float | None:
+    """Вернуть секунды ожидания, если это rate-limit ошибка, иначе None."""
+    if error.status not in (403, 429):
+        return None
+
+    data_text = str(error.data).lower()
+    is_rate_limit = error.status == 429 or "rate limit" in data_text
+    if not is_rate_limit:
+        return None
+
+    retry_after = error.headers.get("retry-after") if error.headers else None
+    if retry_after:
+        try:
+            return float(retry_after)
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_RATE_LIMIT_WAIT
 
 
 def load_seen() -> set[str]:
@@ -87,11 +88,12 @@ def fetch_skill_content(client: Github, repo_full_name: str, path: str) -> str |
         if isinstance(contents, list):
             return None
         return contents.decoded_content.decode("utf-8", errors="replace")
-    except RateLimitExceededException:
-        print("GitHub rate limit hit while fetching content. Waiting 60s.")
-        time.sleep(60)
-        return None
     except GithubException as error:
+        wait = handle_rate_limit(error)
+        if wait is not None:
+            print(f"Rate limit fetching {repo_full_name}/{path}. Waiting {wait:.0f}s.")
+            time.sleep(wait)
+            return None
         print(f"Cannot fetch {repo_full_name}/{path}: {error.status}")
         return None
 
@@ -105,11 +107,7 @@ def fetch_bundle(
     max_files: int,
     max_file_bytes: int,
 ) -> dict[str, Any]:
-    """Скачивает папку навыка целиком: SKILL.md со скриптами и references.
-
-    Без этого в библиотеку попадали записи, которые ссылаются на `scripts/x.py`,
-    а самого скрипта нет — половина прошлого набора была нерабочей.
-    """
+    """Скачивает папку навыка целиком: SKILL.md со скриптами и references."""
     stats: dict[str, Any] = {
         "downloaded": [],
         "skipped": [],
@@ -124,11 +122,12 @@ def fetch_bundle(
             return
         try:
             entries = repo.get_contents(directory)
-        except RateLimitExceededException:
-            print("GitHub rate limit hit while walking bundle. Stopping.")
-            time.sleep(60)
-            return
         except GithubException as error:
+            wait = handle_rate_limit(error)
+            if wait is not None:
+                print(f"Rate limit walking bundle {directory}. Waiting {wait:.0f}s.")
+                time.sleep(wait)
+                return
             stats["failed"].append(f"{directory}: {error.status}")
             return
 
@@ -153,6 +152,10 @@ def fetch_bundle(
             try:
                 payload = entry.decoded_content.decode("utf-8", errors="replace")
             except GithubException as error:
+                wait = handle_rate_limit(error)
+                if wait is not None:
+                    print(f"Rate limit downloading {relative}. Waiting {wait:.0f}s.")
+                    time.sleep(wait)
                 stats["failed"].append(f"{relative}: {error.status}")
                 continue
             destination = target_dir / safe_relative_path(relative)
@@ -197,24 +200,41 @@ def collect(limit: int) -> dict[str, Any]:
                 sort=settings["github"].get("search_sort", "indexed"),
                 order=settings["github"].get("search_order", "desc"),
             )
-        except RateLimitExceededException:
-            print("GitHub search rate limit hit. Waiting 60s and skipping this query.")
-            time.sleep(60)
-            continue
         except GithubException as error:
+            wait = handle_rate_limit(error)
+            if wait is not None:
+                print(f"Rate limit on search '{query}'. Waiting {wait:.0f}s.")
+                time.sleep(wait)
+                continue
             print(f"Search failed for '{query}': {error.status} {error.data}")
             continue
 
         processed_in_query = 0
 
-        try:
-            for code_result in results:
-                if len(collected) >= limit:
-                    break
-                if processed_in_query >= max_pages * per_page:
-                    break
-                processed_in_query += 1
+        while True:
+            if len(collected) >= limit:
+                break
+            if processed_in_query >= max_pages * per_page:
+                break
 
+            try:
+                iterator = iter(results)
+                code_result = next(iterator)
+                results = iterator
+            except StopIteration:
+                break
+            except GithubException as error:
+                wait = handle_rate_limit(error)
+                if wait is not None:
+                    print(f"Rate limit mid-pagination on '{query}'. Waiting {wait:.0f}s.")
+                    time.sleep(wait)
+                    continue
+                print(f"Pagination failed on '{query}': {error.status} {error.data}")
+                break
+
+            processed_in_query += 1
+
+            try:
                 repository = code_result.repository
                 if settings["collection"].get("skip_archived_repositories", True) and repository.archived:
                     continue
@@ -251,7 +271,6 @@ def collect(limit: int) -> dict[str, Any]:
                     max_files=max_bundle_files,
                     max_file_bytes=max_bundle_file_bytes,
                 )
-                # Оценка целостности по тому, что реально лежит на диске рядом с SKILL.md.
                 integrity = check_bundle(content, raw_path.parent)
 
                 title = extract_title(content, fallback=Path(code_result.path).parent.name)
@@ -297,9 +316,8 @@ def collect(limit: int) -> dict[str, Any]:
                 }
                 collected.append(record)
                 seen_additions.append(source_key)
-        except RateLimitExceededException:
-            print("GitHub rate limit hit mid-pagination. Stopping this query early.")
-            continue
+            finally:
+                time.sleep(SEARCH_THROTTLE_SECONDS)
 
     append_pending(collected)
     seen.update(seen_additions)
